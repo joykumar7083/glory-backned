@@ -537,8 +537,29 @@ def _teams_for_user(user) -> list:
     username = str((user or {}).get("username") or "").strip().lower()
     if not username:
         return []
-    # Legacy records without an owner are deliberately denied to regular users.
     return [t for t in teams if str(t.get("owner_username") or "").strip().lower() == username]
+
+
+def _user_owns_uid(user, uid: str) -> bool:
+    if not user:
+        return False
+    if _is_admin_session(user):
+        return True
+    target = str(uid or "").strip()
+    if not target:
+        return False
+    for team in _teams_for_user(user):
+        for account in team.get("accounts", []):
+            if target in (str(account.get("uid") or "").strip(), str(account.get("account_id") or "").strip()):
+                return True
+    return False
+
+
+def _auth_error(request):
+    user = _current_user(request)
+    if not user:
+        return None, aiohttp.web.json_response({"ok": False, "error": "Not logged in"}, status=401)
+    return user, None
 
 
 # ==================== TEAMS STORAGE ====================
@@ -2212,6 +2233,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         "clan_id": str(clan_id),
         "started_at": time.time(),
         "stage_text": f"Connecting to {region} guest service...",
+        "owner_username": str(owner_username or "").strip().lower(),
     }
 
     def _prog(s: str):
@@ -2242,7 +2264,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             lambda: AccountGenerator.generate_batch(
                 count=count,
                 region=region,
-                prefix="JXE",
+                prefix="YUTA",
                 active_mode=True,
                 callback=_prog
             )
@@ -2303,7 +2325,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
                 "uid": uid_s,
                 "password": str(a["password"]),
                 "account_id": str(a.get("account_id") or uid_s),
-                "nickname": str(a.get("name") or a.get("nickname") or f"JXE_{uid_s[-4:]}"),
+                "nickname": str(a.get("name") or a.get("nickname") or f"YUTA_{uid_s[-4:]}"),
                 "region": region,
                 "level": int(a.get("level", 2) or 2),
                 "exp": int(a.get("exp", 48) or 48),
@@ -2568,9 +2590,11 @@ async def api_progress(request):
     user = _current_user(request)
     if not user:
         return aiohttp.web.json_response({"error": "Not logged in"}, status=401)
-    if not _is_admin_session(user):
+    meta = bot_state.create_meta or {}
+    owner = str(meta.get("owner_username") or "").strip().lower()
+    if not _is_admin_session(user) and owner != str(user.get("username") or "").strip().lower():
         return aiohttp.web.json_response({"creating": False, "create_meta": {}, "create_progress": []})
-    return aiohttp.web.json_response({"creating": bot_state.creating, "create_meta": bot_state.create_meta,
+    return aiohttp.web.json_response({"creating": bot_state.creating, "create_meta": meta,
                                      "create_progress": bot_state.create_progress[-50:]})
 
 
@@ -2609,10 +2633,15 @@ async def api_account_add(request):
 
 
 async def api_account_delete(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
         auth_uid = str(body.get("auth_uid", "")).strip()
+        if not (_user_owns_uid(user, uid) or (auth_uid and _user_owns_uid(user, auth_uid))):
+            return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
         for k in (uid, auth_uid, bot_state.game_to_auth_id.get(uid), bot_state.auth_to_game_id.get(uid)):
             if not k:
                 continue
@@ -2631,9 +2660,14 @@ async def api_account_delete(request):
 
 
 async def api_account_refresh(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
+        if not _user_owns_uid(user, uid):
+            return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
         asyncio.create_task(br_engine.refresh_account_profile(bot_state._resolve_uid(uid)))
         return aiohttp.web.json_response({"status": "ok"})
     except Exception as e:
@@ -2641,9 +2675,14 @@ async def api_account_refresh(request):
 
 
 async def api_account_pause(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
+        if not _user_owns_uid(user, uid):
+            return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
         new_state = bot_state.toggle_pause(uid)
         return aiohttp.web.json_response({"status": "ok", "is_paused": new_state})
     except Exception as e:
@@ -2651,8 +2690,17 @@ async def api_account_pause(request):
 
 
 async def api_account_pause_all(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
-        accs = list(bot_state.accounts.keys())
+        if _is_admin_session(user):
+            accs = list(bot_state.accounts.keys())
+        else:
+            owned = _teams_for_user(user)
+            ids = {str(a.get("uid") or "") for t in owned for a in t.get("accounts", [])}
+            ids.update(str(a.get("account_id") or "") for t in owned for a in t.get("accounts", []))
+            accs = [k for k in bot_state.accounts if k in ids]
         all_paused = all(bot_state.is_paused(u) for u in accs) if accs else False
         new_state = not all_paused
         for u in accs:
@@ -2663,11 +2711,16 @@ async def api_account_pause_all(request):
 
 
 async def api_account_restart(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
         if not uid:
             return aiohttp.web.json_response({"ok": False, "error": "UID required"})
+        if not _user_owns_uid(user, uid):
+            return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
         resolved_key = bot_state._resolve_uid(uid)
         alt_auth = bot_state.game_to_auth_id.get(resolved_key) or uid
         for k in {uid, resolved_key, alt_auth}:
@@ -2731,7 +2784,7 @@ async def api_register(request):
     users[u] = {
         "password": _hash_password(p),
         "is_admin": False,
-        "credits": 20,
+        "credits": 0,
         "guilds": [],
         "created": time.time(),
     }
@@ -2822,7 +2875,7 @@ async def api_start_guild(request):
         "at": time.time()
     })
     save_users(users)
-    asyncio.create_task(create_four_accounts(region, guild_id, count, "JXE", owner_username=s["username"]))
+    asyncio.create_task(create_four_accounts(region, guild_id, count, "YUTA", owner_username=s["username"]))
     return aiohttp.web.json_response({"ok": True, "credits_left": u["credits"]})
 
 
@@ -2968,6 +3021,9 @@ async def api_teams(request):
 
 
 async def api_team_delete(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     body = await request.json()
     group_id = str(body.get("group_id") or "").strip()
     clan_id = str(body.get("clan_id") or "").strip()
@@ -2983,6 +3039,9 @@ async def api_team_delete(request):
                         d = json.load(f)
                     tgid = str(d.get("group_id") or d.get("clan_id") or "")
                     tcid = str(d.get("clan_id") or "")
+                    owner_ok = _is_admin_session(user) or str(d.get("owner_username") or "").strip().lower() == str(user.get("username") or "").strip().lower()
+                    if not owner_ok:
+                        continue
                     if group_id:
                         if tgid == group_id or fname == f"group_{group_id}.json":
                             paths.append(fp)
@@ -3062,6 +3121,9 @@ def _restart_team_accounts(t: dict) -> int:
 
 
 async def api_team_action(request):
+    user, error = _auth_error(request)
+    if error:
+        return error
     try:
         body = await request.json()
         group_id = str(body.get("group_id") or "").strip()
@@ -3070,7 +3132,7 @@ async def api_team_action(request):
         if action not in ("pause", "resume", "toggle_pause", "restart"):
             return aiohttp.web.json_response({"ok": False, "error": "Invalid action"})
         target_teams = []
-        for t in load_all_team_files():
+        for t in _teams_for_user(user):
             tgid = str(t.get("group_id") or t.get("clan_id") or "")
             tcid = str(t.get("clan_id") or "")
             if group_id and tgid == group_id:
