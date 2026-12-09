@@ -2599,11 +2599,17 @@ async def api_progress(request):
 
 
 async def api_logs_clear(request):
+    user = _current_user(request)
+    if not user or not _is_admin_session(user):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
     bot_state.logs = []
     return aiohttp.web.json_response({"ok": True})
 
 
 async def api_create_team(request):
+    user = _current_user(request)
+    if not user or not _is_admin_session(user):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
     try:
         body = await request.json()
         region = str(body.get("region", "BD")).upper()
@@ -2619,6 +2625,9 @@ async def api_create_team(request):
 
 
 async def api_account_add(request):
+    user = _current_user(request)
+    if not user or not _is_admin_session(user):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
     try:
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
@@ -2640,7 +2649,7 @@ async def api_account_delete(request):
         body = await request.json()
         uid = str(body.get("uid", "")).strip()
         auth_uid = str(body.get("auth_uid", "")).strip()
-        if not (_user_owns_uid(user, uid) or (auth_uid and _user_owns_uid(user, auth_uid))):
+        if not uid or not _user_owns_uid(user, uid) or (auth_uid and not _user_owns_uid(user, auth_uid)):
             return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
         for k in (uid, auth_uid, bot_state.game_to_auth_id.get(uid), bot_state.auth_to_game_id.get(uid)):
             if not k:
@@ -2856,7 +2865,7 @@ async def api_start_guild(request):
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     guild_id = str(body.get("clan_id") or body.get("guild_id", "")).strip()
-    count = int(body.get("count", 4))
+    count = max(1, min(4, int(body.get("count", 4))))
     region = str(body.get("region", "BD")).upper()
     if not guild_id:
         return aiohttp.web.json_response({"ok": False, "error": "Guild / Clan ID is required"})
@@ -3609,6 +3618,8 @@ async def api_clan_reset_baseline(request):
     region = str(body.get("region") or "BD").strip() or "BD"
     if not cid or not cid.isdigit():
         return aiohttp.web.json_response({"ok": False, "error": "Invalid clan_id"})
+    if not _is_admin_session(s) and not any(str(t.get("clan_id") or "") == cid for t in _teams_for_user(s)):
+        return aiohttp.web.json_response({"ok": False, "error": "Guild not found"}, status=404)
     live = await fetch_clan_info_live(cid, region=region, force=True)
     hist = _load_clan_history()
     ch = hist.get(cid, {})
