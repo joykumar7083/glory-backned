@@ -2651,9 +2651,27 @@ async def api_account_delete(request):
         auth_uid = str(body.get("auth_uid", "")).strip()
         if not uid or not _user_owns_uid(user, uid) or (auth_uid and not _user_owns_uid(user, auth_uid)):
             return aiohttp.web.json_response({"ok": False, "error": "Account not found"}, status=404)
-        for k in (uid, auth_uid, bot_state.game_to_auth_id.get(uid), bot_state.auth_to_game_id.get(uid)):
-            if not k:
-                continue
+        targets = {x for x in (uid, auth_uid, bot_state.game_to_auth_id.get(uid), bot_state.auth_to_game_id.get(uid)) if x}
+        removed = 0
+        for team in _teams_for_user(user):
+            changed = False
+            kept = []
+            for account in team.get("accounts", []):
+                keys = {str(account.get("uid") or ""), str(account.get("account_id") or "")}
+                if targets & keys:
+                    changed = True
+                    removed += 1
+                else:
+                    kept.append(account)
+            if changed:
+                team["accounts"] = kept
+                path = os.path.join(TEAMS_DIR, f"group_{team.get('group_id') or team.get('clan_id')}.json")
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(team, f, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+        for k in targets:
             if k in bot_state.account_workers:
                 bot_state.account_workers[k].cancel()
                 bot_state.account_workers.pop(k, None)
@@ -2663,7 +2681,8 @@ async def api_account_delete(request):
                 br_engine.cache_invalidate(k)
             except Exception:
                 pass
-        return aiohttp.web.json_response({"status": "ok"})
+        _invalidate_teams_memo()
+        return aiohttp.web.json_response({"status": "ok", "removed": removed})
     except Exception as e:
         return aiohttp.web.json_response({"status": "error", "error": str(e)})
 
@@ -3138,7 +3157,7 @@ async def api_team_action(request):
         group_id = str(body.get("group_id") or "").strip()
         clan_id = str(body.get("clan_id") or "").strip()
         action = str(body.get("action") or "").strip().lower()
-        if action not in ("pause", "resume", "toggle_pause", "restart"):
+        if action not in ("pause", "resume", "toggle_pause", "restart", "refresh"):
             return aiohttp.web.json_response({"ok": False, "error": "Invalid action"})
         target_teams = []
         for t in _teams_for_user(user):
@@ -3170,6 +3189,12 @@ async def api_team_action(request):
                         affected += 1
             elif action == "restart":
                 affected += _restart_team_accounts(t)
+            elif action == "refresh":
+                for account in accs:
+                    target_uid = str(account.get("uid") or account.get("account_id") or "")
+                    if target_uid:
+                        asyncio.create_task(br_engine.refresh_account_profile(bot_state._resolve_uid(target_uid)))
+                        affected += 1
         return aiohttp.web.json_response({"ok": True, "affected": affected})
     except Exception as e:
         return aiohttp.web.json_response({"ok": False, "error": str(e)})
