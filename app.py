@@ -2426,6 +2426,34 @@ async def api_ping(request):
     return aiohttp.web.json_response({"pong": True, "app": "JXE BR RANK GLORY", "version": "OB55"})
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _lookup_member_glory(glory_map: dict, *identifiers: Any) -> Tuple[bool, int, Optional[str]]:
+    """Match guild member glory using every known bot identifier."""
+    if not isinstance(glory_map, dict) or not glory_map:
+        return False, 0, None
+    candidates: List[str] = []
+    for identifier in identifiers:
+        value = str(identifier or "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+        if value.isdigit():
+            normalized = str(int(value))
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+    for key in candidates:
+        if key in glory_map:
+            return True, max(0, _safe_int(glory_map.get(key))), key
+    for key, value in glory_map.items():
+        if str(key).strip() in candidates:
+            return True, max(0, _safe_int(value)), str(key)
+    return False, 0, None
+
 def _resolve_weekly_baseline(ch: dict, cur_t: int, cur_w: int) -> int:
     """Resolve the initial weekly glory baseline for Started Glory / Was display."""
     if ch.get("weekly_baseline_locked"):
@@ -2530,11 +2558,17 @@ async def api_stats(request):
         mg_map = (clan_hist.get(cid_a, {}) or {}).get("member_glory", {})
         if not mg_map and cid_a in clan_summaries:
             mg_map = clan_summaries[cid_a].get("member_glory", {}) or {}
-        if mg_map:
-            b_glory = int(mg_map.get(uid_a) or mg_map.get(auid_a) or 0)
-        else:
-            b_glory = int(ac.get("clan_glory") or 0)
+        account_id_a = str(ac.get("account_id") or "")
+        found_glory, b_glory, matched_glory_uid = _lookup_member_glory(
+            mg_map, account_id_a, uid_a, auid_a
+        )
+        if not found_glory:
+            b_glory = max(0, _safe_int(ac.get("clan_glory")))
         ac["clan_glory"] = b_glory
+        ac["current_glory"] = b_glory
+        ac["gained_glory"] = 0
+        ac["glory_data_available"] = bool(found_glory)
+        ac["glory_source_uid"] = matched_glory_uid
         real_bots_glory += b_glory
         enriched_accs.append(ac)
 
@@ -2966,10 +3000,19 @@ async def api_teams(request):
             am = int(live.get("active_matches", 0) or 0)
             mp = int(live.get("matches_played", live.get("matches", 0)) or 0)
             gx = int(live.get("gained_exp", 0) or 0)
-            in_guild = (gid in member_glory_map) or (auid in member_glory_map)
-            mg = int(member_glory_map.get(gid) or member_glory_map.get(auid) or 0)
-            img = int(init_member_glory_map.get(gid) or init_member_glory_map.get(auid) or 0)
-            mg_gain = max(0, mg - img) if img > 0 else mg
+            found_glory, mg, matched_uid = _lookup_member_glory(
+                member_glory_map, gid, auid,
+                a.get("account_id"), a.get("uid"),
+                live.get("uid"), live.get("auth_uid")
+            )
+            found_baseline, img, _baseline_uid = _lookup_member_glory(
+                init_member_glory_map, matched_uid, gid, auid,
+                a.get("account_id"), a.get("uid"),
+                live.get("uid"), live.get("auth_uid")
+            )
+            in_guild = bool(found_glory)
+            # Do not count existing glory as newly gained when no baseline exists.
+            mg_gain = max(0, mg - img) if (found_glory and found_baseline) else 0
             group_member_glory += mg
             group_member_gained += mg_gain
             if not paused and any(k in st for k in ("ONLINE", "IN_MATCH", "SEARCHING", "IN_TEAM", "JOINING", "CONNECTING")):
@@ -2988,8 +3031,13 @@ async def api_teams(request):
                 "level": int(live.get("level") or a.get("level") or 2),
                 "exp": int(live.get("exp") or a.get("exp") or 48),
                 "gained_exp": gx,
-                "clan_glory": mg,
+                "clan_glory": mg if found_glory else 0,
+                "current_glory": mg if found_glory else 0,
                 "gained_glory": mg_gain,
+                "glory_baseline": img if found_baseline else None,
+                "glory_data_available": bool(found_glory),
+                "glory_baseline_available": bool(found_baseline),
+                "glory_member_uid": matched_uid,
                 "in_guild": in_guild,
                 "last_match_time": live.get("last_match_time") or "Ready",
             })
@@ -3030,7 +3078,10 @@ async def api_teams(request):
         t_copy["clan_name"] = c_summary["clan_name"]
         t_copy["clan_info"] = c_summary
         t_copy["group_glory"] = group_member_glory
+        t_copy["group_current_glory"] = group_member_glory
         t_copy["group_glory_gained"] = group_member_gained
+        t_copy["glory_data_available"] = any(b.get("glory_data_available") for b in bots_live)
+        t_copy["glory_updated_at"] = int(ch_rec.get("last_sync_at") or 0)
         t_copy["guild_members_matched"] = matched_cnt
         t_copy["bots_live"] = bots_live
         t_copy["alive_bots"] = alive
